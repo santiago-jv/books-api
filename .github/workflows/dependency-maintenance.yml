@@ -1,0 +1,66 @@
+name: Dependency maintenance
+on:
+  push:
+    branches: [maintenance/security-check-20261220]
+    paths: ['.github/workflows/dependency-maintenance.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Review dependency versions
+        shell: bash
+        run: |
+          set -eu
+          python3 -m venv /tmp/app
+          source /tmp/app/bin/activate
+          cat > requirements.txt <<'REQ'
+          fastapi>=0.115,<1
+          pydantic>=2.10,<3
+          SQLAlchemy>=2.0.36,<2.1
+          psycopg2-binary>=2.9.10,<3
+          PyJWT>=2.10.1,<3
+          bcrypt>=4.2,<5
+          python-dotenv>=1.1,<2
+          uvicorn>=0.34,<1
+          REQ
+          pip install --only-binary=:all: -q -r requirements.txt
+          pip check
+          pip freeze > /tmp/locked
+          sed 's/^/PIN /' /tmp/locked
+          python - <<'PY'
+          import json, urllib.request, time
+          def scan(label, eco, pairs):
+              q = [{'package': {'ecosystem':eco,'name':n}, 'version':v} for n,v in pairs if v]
+              assert q, label
+              req=urllib.request.Request('https://api.osv.dev/v1/querybatch',json.dumps({'queries':q}).encode(),{'Content-Type':'application/json'})
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(req,timeout=60) as res:
+                          out=json.load(res)['results']
+                      break
+                  except Exception:
+                      if i==2: raise
+                      time.sleep(3)
+              assert len(out)==len(q)
+              print('TOTAL', label, len(q), sum(bool(r.get('vulns')) for r in out))
+              for p,r in zip(q,out):
+                  if r.get('vulns'):
+                      print('AUDIT',label,p['package']['name'],p['version'],','.join(v['id'] for v in r['vulns']))
+          
+          scan("books-new","PyPI",[line.strip().split("==") for line in open("/tmp/locked") if "==" in line])
+          PY
+          sed -i '/^        print(token)$/d' main.py
+          JWT_SECRET_KEY=local-test-value-only-for-smoke-tests DATABASE_NAME=test DATABASE_USER=test DATABASE_PASSWORD=test DATABASE_HOST=localhost python - <<'PY'
+          from unittest.mock import patch
+          with patch('sqlalchemy.sql.schema.MetaData.create_all'):
+              from main import app
+              paths = app.openapi()['paths']
+              assert '/books/' in paths and '/auth/register' in paths
+              print("RESULT OpenAPI rendered", len(paths))
+          PY
