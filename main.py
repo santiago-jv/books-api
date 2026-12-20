@@ -27,7 +27,6 @@ async def verify_authorization(request:Request, call_next):
         return response  
     try:
         token = request.headers["Authorization"]
-        print(token)
         user = jwt.decode(token, JWT_SECRET_KEY, algorithms=["HS256"])
      
        
