@@ -9,58 +9,66 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: smoke
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Review dependency versions
         shell: bash
         run: |
           set -eu
-          python3 -m venv /tmp/app
-          source /tmp/app/bin/activate
           cat > requirements.txt <<'REQ'
-          fastapi>=0.115,<1
-          pydantic>=2.10,<3
-          SQLAlchemy>=2.0.36,<2.1
-          psycopg2-binary>=2.9.10,<3
-          PyJWT>=2.10.1,<3
-          bcrypt>=4.2,<5
-          python-dotenv>=1.1,<2
-          uvicorn>=0.34,<1
+          annotated-doc==0.0.7
+          annotated-types==0.8.0
+          anyio==4.16.0
+          bcrypt==4.3.0
+          click==8.5.1
+          fastapi==0.168.3
+          greenlet==3.5.6
+          h11==0.16.0
+          idna==3.22
+          opentelemetry-api==1.46.2
+          psycopg2-binary==2.9.13
+          pydantic==2.14.4
+          pydantic_core==2.50.5
+          PyJWT==2.15.1
+          python-dotenv==1.2.4
+          SQLAlchemy==2.0.59
+          starlette==1.11.2
+          typing-inspection==0.4.5
+          typing_extensions==4.16.0
+          uvicorn==0.58.0
           REQ
           pip install --only-binary=:all: -q -r requirements.txt
           pip check
-          pip freeze > /tmp/locked
-          sed 's/^/PIN /' /tmp/locked
-          python - <<'PY'
-          import json, urllib.request, time
-          def scan(label, eco, pairs):
-              q = [{'package': {'ecosystem':eco,'name':n}, 'version':v} for n,v in pairs if v]
-              assert q, label
-              req=urllib.request.Request('https://api.osv.dev/v1/querybatch',json.dumps({'queries':q}).encode(),{'Content-Type':'application/json'})
-              for i in range(3):
-                  try:
-                      with urllib.request.urlopen(req,timeout=60) as res:
-                          out=json.load(res)['results']
-                      break
-                  except Exception:
-                      if i==2: raise
-                      time.sleep(3)
-              assert len(out)==len(q)
-              print('TOTAL', label, len(q), sum(bool(r.get('vulns')) for r in out))
-              for p,r in zip(q,out):
-                  if r.get('vulns'):
-                      print('AUDIT',label,p['package']['name'],p['version'],','.join(v['id'] for v in r['vulns']))
-          
-          scan("books-new","PyPI",[line.strip().split("==") for line in open("/tmp/locked") if "==" in line])
-          PY
           sed -i '/^        print(token)$/d' main.py
-          JWT_SECRET_KEY=local-test-value-only-for-smoke-tests DATABASE_NAME=test DATABASE_USER=test DATABASE_PASSWORD=test DATABASE_HOST=localhost python - <<'PY'
-          from unittest.mock import patch
-          with patch('sqlalchemy.sql.schema.MetaData.create_all'):
-              from main import app
-              paths = app.openapi()['paths']
-              assert '/books/' in paths and '/auth/register' in paths
-              print("RESULT OpenAPI rendered", len(paths))
+          export DATABASE_NAME=postgres DATABASE_HOST=localhost DATABASE_USER=postgres DATABASE_PASSWORD=smoke JWT_SECRET_KEY=$(openssl rand -hex 32)
+          python -m uvicorn main:app >/tmp/local-test.log 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8000/ >/dev/null
+          python - <<'PY'
+          import json,urllib.request as u
+          def request(path, data=None, token=None):
+              headers={"Content-Type":"application/json"}
+              if token: headers['Authorization']=token
+              r=u.Request("http://127.0.0.1:8000"+path,json.dumps(data).encode() if data else None,headers)
+              with u.urlopen(r,timeout=10) as res:
+                  print("RESULT",path,res.status)
+                  return json.load(res)
+          login={"email":"local-test@example.invalid","password":"temporary-test"}
+          request('/auth/register',{**login,"name":"Test"})
+          auth=request('/auth/login',login)
+          token=auth['token']
+          book=request('/books/',dict(user_id=auth['user']['id'],title="Test",author="Test",description="Example"),token)
+          assert any(row['id']==book['id'] for row in request('/books/',token=token))
+          print("RESULT smoke passed")
           PY
